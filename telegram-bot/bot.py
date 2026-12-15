@@ -72,18 +72,33 @@ def issue_key(user_id: int) -> str:
         raise RuntimeError('Не удалось создать уникальный ключ')
 
 
+# Единый минималистичный стиль. Без emoji, только текст и разделители.
+BOT_TITLE = '<b>MANSORY  /  HOLIDOLLA</b>'
+LINE = '━━━━━━━━━━━━━━━━━━'
+
+
+def screen(title: str, body: str) -> str:
+    return f'{BOT_TITLE}\n{LINE}\n<b>{title}</b>\n\n{body}\n{LINE}'
+
+
 def join_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text='📢 Подписаться на канал', url=CHANNEL_URL)],
-        [InlineKeyboardButton(text='✅ Проверить подписку', callback_data='check_sub')],
+        [InlineKeyboardButton(text='Подписаться на канал', url=CHANNEL_URL)],
+        [InlineKeyboardButton(text='Проверить подписку', callback_data='check_sub')],
     ])
 
 
 def menu_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text='🔑 Получить ключ', callback_data='get_key')],
-        [InlineKeyboardButton(text='📦 Скачать APK', callback_data='get_apk')],
-        [InlineKeyboardButton(text='🔄 Проверить подписку', callback_data='check_sub')],
+        [InlineKeyboardButton(text='Мой ключ', callback_data='get_key')],
+        [InlineKeyboardButton(text='Скачать приложение', callback_data='get_apk')],
+        [InlineKeyboardButton(text='Проверить подписку', callback_data='check_sub')],
+    ])
+
+
+def back_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text='Вернуться в меню', callback_data='go_menu')],
     ])
 
 
@@ -103,9 +118,9 @@ async def subscribed(bot: Bot, user_id: int) -> bool | None:
 async def require_subscription(bot: Bot, user_id: int) -> tuple[bool, str]:
     status = await subscribed(bot, user_id)
     if status is None:
-        return False, '⚠️ Не получилось проверить подписку. Убедитесь, что бот — администратор канала, и повторите попытку.'
+        return False, 'Не удалось проверить подписку. Повторите попытку позднее.\n\nЕсли ошибка сохраняется, обратитесь к администратору.'
     if not status:
-        return False, '🔒 Сначала подпишитесь на наш канал, затем нажмите «Проверить подписку».'
+        return False, 'Подписка не найдена.\n\nПодпишитесь на наш канал и нажмите «Проверить подписку».'
     return True, ''
 
 
@@ -126,19 +141,40 @@ dp = Dispatcher()
 async def start(message: Message, bot: Bot):
     ok, problem = await require_subscription(bot, message.from_user.id)
     if not ok:
-        await message.answer('👋 Добро пожаловать в MANSORY HOLIDOLLA!\n\n' + problem, reply_markup=join_keyboard())
+        await message.answer(
+            screen('ДОСТУП К СИСТЕМЕ', problem),
+            parse_mode='HTML', reply_markup=join_keyboard()
+        )
         return
-    await message.answer('✅ Подписка подтверждена!\nВыберите действие:', reply_markup=menu_keyboard())
+    update_tg_profile(message.from_user)
+    await message.answer(
+        screen('ЛИЧНЫЙ КАБИНЕТ', 'Подписка подтверждена.\nВыберите нужный раздел.'),
+        parse_mode='HTML', reply_markup=menu_keyboard()
+    )
+
+
+@dp.callback_query(F.data == 'go_menu')
+async def go_menu(callback: CallbackQuery, bot: Bot):
+    ok, problem = await require_subscription(bot, callback.from_user.id)
+    await callback.answer()
+    if not ok:
+        await callback.message.answer(screen('ДОСТУП ЗАКРЫТ', problem), parse_mode='HTML', reply_markup=join_keyboard())
+        return
+    await callback.message.answer(screen('ЛИЧНЫЙ КАБИНЕТ', 'Выберите нужный раздел.'), parse_mode='HTML', reply_markup=menu_keyboard())
 
 
 @dp.callback_query(F.data == 'check_sub')
 async def check_sub(callback: CallbackQuery, bot: Bot):
     ok, problem = await require_subscription(bot, callback.from_user.id)
-    await callback.answer('Подписка подтверждена!' if ok else 'Подписка не подтверждена', show_alert=False)
+    await callback.answer('Подписка подтверждена' if ok else 'Подписка не подтверждена', show_alert=False)
     if ok:
-        await callback.message.answer('✅ Доступ открыт! Выберите действие:', reply_markup=menu_keyboard())
+        update_tg_profile(callback.from_user)
+        await callback.message.answer(
+            screen('ДОСТУП ОТКРЫТ', 'Подписка подтверждена.\nВыберите действие.'),
+            parse_mode='HTML', reply_markup=menu_keyboard()
+        )
     else:
-        await callback.message.answer(problem, reply_markup=join_keyboard())
+        await callback.message.answer(screen('ДОСТУП ЗАКРЫТ', problem), parse_mode='HTML', reply_markup=join_keyboard())
 
 
 @dp.callback_query(F.data == 'get_key')
@@ -146,11 +182,14 @@ async def get_key(callback: CallbackQuery, bot: Bot):
     ok, problem = await require_subscription(bot, callback.from_user.id)
     await callback.answer()
     if not ok:
-        await callback.message.answer(problem, reply_markup=join_keyboard())
+        await callback.message.answer(screen('ДОСТУП ЗАКРЫТ', problem), parse_mode='HTML', reply_markup=join_keyboard())
         return
     key = issue_key(callback.from_user.id)
     update_tg_profile(callback.from_user)
-    await callback.message.answer(f'🔑 Ваш персональный ключ:\n\n<code>{key}</code>\n\nКлюч закреплён за вашим Telegram ID.', parse_mode='HTML')
+    body = (f'Ваш персональный ключ:\n\n<code>{html.escape(key)}</code>\n\n'
+            'Скопируйте ключ и вставьте его в окно авторизации приложения.\n\n'
+            'Ключ индивидуален и привязывается к одному устройству при первой активации.')
+    await callback.message.answer(screen('ЛИЦЕНЗИОННЫЙ КЛЮЧ', body), parse_mode='HTML', reply_markup=back_keyboard())
 
 
 @dp.callback_query(F.data == 'get_apk')
@@ -158,17 +197,18 @@ async def get_apk(callback: CallbackQuery, bot: Bot):
     ok, problem = await require_subscription(bot, callback.from_user.id)
     await callback.answer()
     if not ok:
-        await callback.message.answer(problem, reply_markup=join_keyboard())
+        await callback.message.answer(screen('ДОСТУП ЗАКРЫТ', problem), parse_mode='HTML', reply_markup=join_keyboard())
         return
     apk_file_id = get_setting('apk_file_id')
     if not apk_file_id:
-        await callback.message.answer('📦 APK пока не загружен администратором.')
+        await callback.message.answer(screen('ПРИЛОЖЕНИЕ', 'Файл пока не загружен администратором.'), parse_mode='HTML', reply_markup=back_keyboard())
         return
     try:
-        await bot.send_document(chat_id=callback.from_user.id, document=apk_file_id, caption='📦 MANSORY HOLIDOLLA — APK')
+        await bot.send_document(chat_id=callback.from_user.id, document=apk_file_id,
+                                caption=screen('ПРИЛОЖЕНИЕ', 'Установочный APK-файл.'), parse_mode='HTML')
     except TelegramAPIError:
         logging.exception('Failed to send APK')
-        await callback.message.answer('⚠️ Не удалось отправить APK. Сообщите администратору.')
+        await callback.message.answer(screen('ОШИБКА ЗАГРУЗКИ', 'Не удалось отправить файл. Обратитесь к администратору.'), parse_mode='HTML')
 
 
 @dp.message(Command('setapk'))
@@ -176,7 +216,7 @@ async def set_apk_command(message: Message):
     if message.from_user.id != ADMIN_ID:
         return
     if not message.reply_to_message or not message.reply_to_message.document:
-        await message.answer('Ответь командой /setapk на сообщение с APK-файлом.')
+        await message.answer('Ответьте командой /setapk на сообщение с APK-файлом.')
         return
     await save_apk(message, message.reply_to_message.document)
 
@@ -184,11 +224,11 @@ async def set_apk_command(message: Message):
 async def save_apk(message: Message, document: Document):
     filename = (document.file_name or '').lower()
     if not filename.endswith('.apk'):
-        await message.answer('❌ Нужен файл с расширением .apk.')
+        await message.answer('Требуется файл формата .apk.')
         return
     set_setting('apk_file_id', document.file_id)
     set_setting('apk_filename', document.file_name or 'app.apk')
-    await message.answer('✅ APK сохранён. Подписчики смогут получить его кнопкой «Скачать APK».')
+    await message.answer(screen('ФАЙЛ ОБНОВЛЁН', 'APK сохранён и доступен подписчикам.'), parse_mode='HTML')
 
 
 @dp.message(F.document)
@@ -208,21 +248,32 @@ async def stats(message: Message):
         ).fetchall()
     apk_name = get_setting('apk_filename') or 'не загружен'
     activated = sum(1 for r in rows if r[2])
-    header = (f'📊 <b>MANSORY — статистика</b>\n'
-              f'Ключей: {len(rows)} | Привязано устройств: {activated}\n'
-              f'APK: {html.escape(apk_name)}\n\n')
-    chunks = [header]
-    for user_id, key, device_hash, device_model, username, name, last_seen in rows:
+    header = screen('СТАТИСТИКА',
+        f'Выдано ключей: <b>{len(rows)}</b>\n'
+        f'Активных привязок: <b>{activated}</b>\n'
+        f'APK: {html.escape(apk_name)}')
+    await message.answer(header, parse_mode='HTML')
+    if not rows:
+        return
+    chunks = []
+    current = ''
+    for i, (user_id, key, device_hash, device_model, username, name, last_seen) in enumerate(rows, 1):
         user = f'@{html.escape(username)}' if username else html.escape(name or 'Неизвестен')
-        model = html.escape(device_model or 'Модель ещё не передана') if device_hash else 'Не активирован'
-        entry = (f'👤 {user} | ID: <code>{user_id}</code>\n'
-                 f'🔑 <code>{html.escape(key)}</code>\n'
-                 f'📱 {model}\n'
-                 f'🔒 {"Привязан" if device_hash else "Нет привязки"}\n'
-                 f'🕒 {html.escape(last_seen or "Нет входов")} UTC\n\n')
-        if len(chunks[-1]) + len(entry) > 3500:
-            chunks.append('')
-        chunks[-1] += entry
+        model = html.escape(device_model or 'Модель не передана') if device_hash else 'Не активирован'
+        entry = (f'<b>ПОЛЬЗОВАТЕЛЬ {i}</b>\n'
+                 f'Telegram: {user}\n'
+                 f'ID: <code>{user_id}</code>\n'
+                 f'Ключ: <code>{html.escape(key)}</code>\n'
+                 f'Устройство: {model}\n'
+                 f'Привязка: {"Да" if device_hash else "Нет"}\n'
+                 f'Последний вход: {html.escape(last_seen or "Нет данных")} UTC\n'
+                 f'{LINE}\n')
+        if len(current) + len(entry) > 3500:
+            chunks.append(current)
+            current = ''
+        current += entry
+    if current:
+        chunks.append(current)
     for chunk in chunks:
         await message.answer(chunk, parse_mode='HTML')
 
@@ -231,13 +282,11 @@ async def stats(message: Message):
 async def mykey(message: Message, bot: Bot):
     ok, problem = await require_subscription(bot, message.from_user.id)
     if not ok:
-        await message.answer(problem, reply_markup=join_keyboard())
+        await message.answer(screen('ДОСТУП ЗАКРЫТ', problem), parse_mode='HTML', reply_markup=join_keyboard())
         return
     key = issue_key(message.from_user.id)
     update_tg_profile(message.from_user)
-    await message.answer(f'🔑 Ваш ключ: <code>{key}</code>', parse_mode='HTML')
-
-
+    await message.answer(screen('ВАШ КЛЮЧ', f'<code>{html.escape(key)}</code>\n\nКлюч привязывается к одному устройству.'), parse_mode='HTML', reply_markup=menu_keyboard())
 
 
 # Ключ является секретом доступа (bearer credential). Не публикуйте его.
@@ -299,7 +348,7 @@ async def reset_device(message: Message):
     with connect() as con:
         result = con.execute('UPDATE users SET device_hash=NULL, device_model=NULL, last_seen=NULL WHERE access_key=?', (parts[1].strip(),))
         con.commit()
-    await message.answer('Привязка устройства сброшена. Следующий успешный вход привяжет новое устройство.' if result.rowcount else 'Ключ не найден.')
+    await message.answer(screen('СБРОС ПРИВЯЗКИ', 'Привязка сброшена. Следующий успешный вход зарегистрирует новое устройство.' if result.rowcount else 'Ключ не найден.'), parse_mode='HTML')
 
 
 @dp.message(Command('delkey'))
@@ -313,7 +362,7 @@ async def delkey(message: Message):
     with connect() as con:
         count = con.execute('DELETE FROM users WHERE access_key=?', (parts[1].strip(),)).rowcount
         con.commit()
-    await message.answer('Ключ аннулирован.' if count else 'Ключ не найден.')
+    await message.answer(screen('УДАЛЕНИЕ КЛЮЧА', 'Ключ аннулирован.' if count else 'Ключ не найден.'), parse_mode='HTML')
 
 
 @dp.message(Command('genkey'))
@@ -325,7 +374,7 @@ async def genkey(message: Message):
         await message.answer('Использование: /genkey TELEGRAM_USER_ID')
         return
     user_id = int(parts[1].strip())
-    await message.answer(f'Ключ для {user_id}: <code>{issue_key(user_id)}</code>', parse_mode='HTML')
+    await message.answer(screen('НОВЫЙ КЛЮЧ', f'Telegram ID: <code>{user_id}</code>\n\n<code>{issue_key(user_id)}</code>'), parse_mode='HTML')
 
 
 async def main():
