@@ -1,182 +1,199 @@
-import logging
 import asyncio
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+import logging
+import os
+import secrets
+import sqlite3
+from pathlib import Path
 
-# ===== НАСТРОЙКИ =====
-logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
-logger = logging.getLogger(__name__)
+from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ChatMemberStatus
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, Document, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-TOKEN = "8915090375:AAESoUc7a3uzaSYNG0PtkV-pwx_W5kDB5OY"
-FILE_ID = "BQACAgEAAxkBAAMSapQmbDKqOUaovRguzF6ZIjJ5sXgAAmYIAALHjqFExCBKzOgmHp09BA"
+TOKEN = os.getenv('BOT_TOKEN', '9121774505:AAGjWOeHtIatMGKvdk2XCMcok8WkCtHlTv4').strip()
+CHANNEL_ID = -1005889986636
+ADMIN_ID = 8733257796
+CHANNEL_URL = 'https://t.me/MansoryHolidolla_br'
+DB_FILE = Path(__file__).with_name('bot.sqlite3')
 
-# ===== КАНАЛЫ ДЛЯ ПОДПИСКИ =====
-CHANNELS = [
-    {
-        "id": "-1003204433403",
-        "link": "https://t.me/MansoryHolidolla_br",
-        "name": "Mansory Holidolla"
-    },
-    {
-        "id": "-1003758523737",
-        "link": "https://t.me/JoonNovember",
-        "name": "Резерв"
-    }
-]
 
-# ===== ПРОВЕРКА ПОДПИСКИ НА ВСЕ КАНАЛЫ =====
-async def check_user_subscription(user_id, context):
-    """Проверяет подписку пользователя на ВСЕ каналы"""
-    results = {}
-    
-    for channel in CHANNELS:
-        channel_id = channel["id"]
-        channel_name = channel["name"]
-        
-        try:
-            member = await context.bot.get_chat_member(chat_id=channel_id, user_id=user_id)
-            is_subscribed = member.status in ['member', 'administrator', 'creator']
-            results[channel_name] = is_subscribed
-            logger.info(f"Канал {channel_name}: статус {member.status} для {user_id}")
-        except Exception as e:
-            logger.error(f"Ошибка проверки канала {channel_name}: {e}")
-            results[channel_name] = False
-    
-    # Подписан ли на ВСЕ каналы
-    all_subscribed = all(results.values())
-    return all_subscribed, results
+def connect():
+    con = sqlite3.connect(DB_FILE)
+    con.execute('CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, access_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)')
+    con.execute('CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    con.commit()
+    return con
 
-# ===== СТАРТ =====
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    first_name = update.effective_user.first_name
-    
-    # Проверяем подписку на все каналы
-    all_subscribed, subscriptions = await check_user_subscription(user_id, context)
-    
-    if all_subscribed:
-        # Подписан на все каналы
-        keyboard = [[InlineKeyboardButton("📥 Получить файл", callback_data="get_file")]]
-        await update.message.reply_text(
-            f"✅ Привет, {first_name}!\nТы подписан на все каналы.\nНажми кнопку для получения файла.",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
+
+def get_setting(name: str):
+    with connect() as con:
+        row = con.execute('SELECT value FROM settings WHERE name=?', (name,)).fetchone()
+        return row[0] if row else None
+
+
+def set_setting(name: str, value: str):
+    with connect() as con:
+        con.execute('INSERT INTO settings (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value=excluded.value', (name, value))
+        con.commit()
+
+
+def issue_key(user_id: int) -> str:
+    with connect() as con:
+        existing = con.execute('SELECT access_key FROM users WHERE user_id=?', (user_id,)).fetchone()
+        if existing:
+            return existing[0]
+        key = 'MANSORY-' + secrets.token_hex(8).upper()
+        con.execute('INSERT INTO users (user_id, access_key) VALUES (?, ?)', (user_id, key))
+        con.commit()
+        return key
+
+
+def join_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text='📢 Подписаться на канал', url=CHANNEL_URL)],
+        [InlineKeyboardButton(text='✅ Проверить подписку', callback_data='check_sub')],
+    ])
+
+
+def menu_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text='🔑 Получить ключ', callback_data='get_key')],
+        [InlineKeyboardButton(text='📦 Скачать APK', callback_data='get_apk')],
+        [InlineKeyboardButton(text='🔄 Проверить подписку', callback_data='check_sub')],
+    ])
+
+
+async def subscribed(bot: Bot, user_id: int) -> bool | None:
+    try:
+        member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+    except TelegramAPIError as e:
+        logging.warning('Membership check failed: %s', e)
+        return None
+    if member.status in (ChatMemberStatus.CREATOR, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.MEMBER):
+        return True
+    if member.status == ChatMemberStatus.RESTRICTED:
+        return bool(getattr(member, 'is_member', False))
+    return False
+
+
+async def require_subscription(bot: Bot, user_id: int) -> tuple[bool, str]:
+    status = await subscribed(bot, user_id)
+    if status is None:
+        return False, '⚠️ Не получилось проверить подписку. Убедитесь, что бот — администратор канала, и повторите попытку.'
+    if not status:
+        return False, '🔒 Сначала подпишитесь на наш канал, затем нажмите «Проверить подписку».'
+    return True, ''
+
+
+dp = Dispatcher()
+
+
+@dp.message(CommandStart())
+async def start(message: Message, bot: Bot):
+    ok, problem = await require_subscription(bot, message.from_user.id)
+    if not ok:
+        await message.answer('👋 Добро пожаловать в MANSORY HOLIDOLLA!\n\n' + problem, reply_markup=join_keyboard())
+        return
+    await message.answer('✅ Подписка подтверждена!\nВыберите действие:', reply_markup=menu_keyboard())
+
+
+@dp.callback_query(F.data == 'check_sub')
+async def check_sub(callback: CallbackQuery, bot: Bot):
+    ok, problem = await require_subscription(bot, callback.from_user.id)
+    await callback.answer('Подписка подтверждена!' if ok else 'Подписка не подтверждена', show_alert=False)
+    if ok:
+        await callback.message.answer('✅ Доступ открыт! Выберите действие:', reply_markup=menu_keyboard())
     else:
-        # Не подписан на некоторые каналы
-        keyboard = []
-        
-        # Добавляем кнопки для неподписанных каналов
-        for channel in CHANNELS:
-            if not subscriptions.get(channel["name"], False):
-                keyboard.append([InlineKeyboardButton(f"📢 Подписаться на {channel['name']}", url=channel["link"])])
-        
-        keyboard.append([InlineKeyboardButton("✅ Я подписался на всё", callback_data="check_subs")])
-        
-        # Список каналов, на которые нужно подписаться
-        missing_channels = [ch["name"] for ch in CHANNELS if not subscriptions.get(ch["name"], False)]
-        missing_text = "\n".join([f"• {ch}" for ch in missing_channels])
-        
-        await update.message.reply_text(
-            f"❌ Привет, {first_name}!\nПодпишись на эти каналы:\n{missing_text}\n\nПосле подписки нажми кнопку:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
+        await callback.message.answer(problem, reply_markup=join_keyboard())
 
-# ===== КНОПКИ =====
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    
-    user_id = query.from_user.id
-    first_name = query.from_user.first_name
-    
-    if query.data == "check_subs":
-        # Проверяем подписку на все каналы
-        all_subscribed, subscriptions = await check_user_subscription(user_id, context)
-        
-        if all_subscribed:
-            # Всё хорошо
-            keyboard = [[InlineKeyboardButton("📥 Получить файл", callback_data="get_file")]]
-            await query.edit_message_text(
-                f"✅ Отлично, {first_name}! Теперь ты подписан на все каналы.",
-                reply_markup=InlineKeyboardMarkup(keyboard)
-            )
-        else:
-            # Всё ещё не подписан на некоторые каналы
-            keyboard = []
-            
-            # Добавляем кнопки для неподписанных каналов
-            for channel in CHANNELS:
-                if not subscriptions.get(channel["name"], False):
-                    keyboard.append([InlineKeyboardButton(f"📢 {channel['name']}", url=channel["link"])])
-            
-            keyboard.append([InlineKeyboardButton("🔄 Проверить снова", callback_data="check_subs")])
-            
-            # Список каналов, на которые нужно подписаться
-            missing_channels = [ch["name"] for ch in CHANNELS if not subscriptions.get(ch["name"], False)]
-            missing_text = "\n".join([f"• {ch}" for ch in missing_channels])
-            
-            await query.edit_message_text(
-                f"❌ {first_name}, ты всё ещё не подписан на эти каналы:\n{missing_text}",
-                reply_markup=InlineKeyboardMarkup(keyboard)
-            )
-    
-    elif query.data == "get_file":
-        # Отправляем файл
-        try:
-            await query.edit_message_text("📤 Отправляю файл...")
-            await context.bot.send_document(chat_id=user_id, document=FILE_ID)
-            await query.edit_message_text("✅ Файл отправлен!")
-        except Exception as e:
-            await query.edit_message_text(f"❌ Ошибка: {e}")
 
-# ===== ДИАГНОСТИКА =====
-async def diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Проверка статуса бота"""
-    user_id = update.effective_user.id
-    
-    text = f"🔍 Диагностика для {user_id}:\n\n"
-    
-    for channel in CHANNELS:
-        channel_id = channel["id"]
-        channel_name = channel["name"]
-        
-        text += f"📢 Канал: {channel_name}\n"
-        
-        try:
-            chat = await context.bot.get_chat(channel_id)
-            text += f"   ✅ Найден: {chat.title}\n"
-            
-            try:
-                bot_in_channel = await context.bot.get_chat_member(channel_id, context.bot.id)
-                text += f"   Бот в канале: {bot_in_channel.status}\n"
-            except Exception as e:
-                text += f"   ❌ Бот не в канале: {e}\n"
-                
-            try:
-                user_in_channel = await context.bot.get_chat_member(channel_id, user_id)
-                text += f"   Вы в канале: {user_in_channel.status}\n"
-            except Exception as e:
-                text += f"   ❌ Ошибка проверки вас: {e}\n"
-                
-        except Exception as e:
-            text += f"   ❌ Канал недоступен: {e}\n"
-        
-        text += "\n"
-    
-    await update.message.reply_text(text)
+@dp.callback_query(F.data == 'get_key')
+async def get_key(callback: CallbackQuery, bot: Bot):
+    ok, problem = await require_subscription(bot, callback.from_user.id)
+    await callback.answer()
+    if not ok:
+        await callback.message.answer(problem, reply_markup=join_keyboard())
+        return
+    key = issue_key(callback.from_user.id)
+    await callback.message.answer(f'🔑 Ваш персональный ключ:\n\n<code>{key}</code>\n\nКлюч закреплён за вашим Telegram ID.', parse_mode='HTML')
 
-# ===== ЗАПУСК =====
-def main():
-    print("🚀 Запуск бота...")
-    
-    app = Application.builder().token(TOKEN).build()
-    
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("diag", diag))
-    app.add_handler(CallbackQueryHandler(button_handler))
-    
-    print("✅ Бот запущен!")
-    app.run_polling(allowed_updates=['message', 'callback_query'])
+
+@dp.callback_query(F.data == 'get_apk')
+async def get_apk(callback: CallbackQuery, bot: Bot):
+    ok, problem = await require_subscription(bot, callback.from_user.id)
+    await callback.answer()
+    if not ok:
+        await callback.message.answer(problem, reply_markup=join_keyboard())
+        return
+    apk_file_id = get_setting('apk_file_id')
+    if not apk_file_id:
+        await callback.message.answer('📦 APK пока не загружен администратором.')
+        return
+    try:
+        await bot.send_document(chat_id=callback.from_user.id, document=apk_file_id, caption='📦 MANSORY HOLIDOLLA — APK')
+    except TelegramAPIError:
+        logging.exception('Failed to send APK')
+        await callback.message.answer('⚠️ Не удалось отправить APK. Сообщите администратору.')
+
+
+@dp.message(Command('setapk'))
+async def set_apk_command(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not message.reply_to_message or not message.reply_to_message.document:
+        await message.answer('Ответь командой /setapk на сообщение с APK-файлом.')
+        return
+    await save_apk(message, message.reply_to_message.document)
+
+
+async def save_apk(message: Message, document: Document):
+    filename = (document.file_name or '').lower()
+    if not filename.endswith('.apk'):
+        await message.answer('❌ Нужен файл с расширением .apk.')
+        return
+    set_setting('apk_file_id', document.file_id)
+    set_setting('apk_filename', document.file_name or 'app.apk')
+    await message.answer('✅ APK сохранён. Подписчики смогут получить его кнопкой «Скачать APK».')
+
+
+@dp.message(F.document)
+async def admin_upload(message: Message):
+    if message.from_user.id == ADMIN_ID:
+        await save_apk(message, message.document)
+
+
+@dp.message(Command('stats'))
+async def stats(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    with connect() as con:
+        total = con.execute('SELECT COUNT(*) FROM users').fetchone()[0]
+    apk_name = get_setting('apk_filename') or 'не загружен'
+    await message.answer(f'📊 Выдано ключей: {total}\n📦 APK: {apk_name}')
+
+
+@dp.message(Command('mykey'))
+async def mykey(message: Message, bot: Bot):
+    ok, problem = await require_subscription(bot, message.from_user.id)
+    if not ok:
+        await message.answer(problem, reply_markup=join_keyboard())
+        return
+    await message.answer(f'🔑 Ваш ключ: <code>{issue_key(message.from_user.id)}</code>', parse_mode='HTML')
+
+
+async def main():
+    if not TOKEN:
+        raise RuntimeError('Укажите BOT_TOKEN в переменной окружения.')
+    with connect():
+        pass
+    logging.basicConfig(level=logging.INFO)
+    bot = Bot(token=TOKEN)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+
 
 if __name__ == '__main__':
-    main()
+    asyncio.run(main())
