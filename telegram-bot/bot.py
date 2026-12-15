@@ -2,8 +2,11 @@ import asyncio
 import logging
 import os
 import secrets
+import string
+import re
 import sqlite3
 from pathlib import Path
+from aiohttp import web
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatMemberStatus
@@ -16,6 +19,8 @@ CHANNEL_ID = -1005889986636
 ADMIN_ID = 8733257796
 CHANNEL_URL = 'https://t.me/MansoryHolidolla_br'
 DB_FILE = Path(__file__).with_name('bot.sqlite3')
+PORT = int(os.getenv('PORT', '8080'))
+KEY_PATTERN = re.compile(r'^MANSORY-[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2}$')
 
 
 def connect():
@@ -41,12 +46,20 @@ def set_setting(name: str, value: str):
 def issue_key(user_id: int) -> str:
     with connect() as con:
         existing = con.execute('SELECT access_key FROM users WHERE user_id=?', (user_id,)).fetchone()
-        if existing:
+        if existing and KEY_PATTERN.fullmatch(existing[0]):
             return existing[0]
-        key = 'MANSORY-' + secrets.token_hex(8).upper()
-        con.execute('INSERT INTO users (user_id, access_key) VALUES (?, ?)', (user_id, key))
-        con.commit()
-        return key
+        # Старые ключи без разделителей перевыпускаются в новом формате.
+        for _ in range(10):
+            alphabet = string.ascii_uppercase + string.digits
+            key = 'MANSORY-' + '-'.join(''.join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3))
+            try:
+                con.execute('INSERT INTO users(user_id,access_key) VALUES (?,?) '
+                            'ON CONFLICT(user_id) DO UPDATE SET access_key=excluded.access_key', (user_id, key))
+                con.commit()
+                return key
+            except sqlite3.IntegrityError:
+                pass
+        raise RuntimeError('Не удалось создать уникальный ключ')
 
 
 def join_keyboard():
@@ -182,6 +195,65 @@ async def mykey(message: Message, bot: Bot):
     await message.answer(f'🔑 Ваш ключ: <code>{issue_key(message.from_user.id)}</code>', parse_mode='HTML')
 
 
+
+
+# Ключ является секретом доступа (bearer credential). Не публикуйте его.
+# Проверка всегда выполняется на сервере; в APK не размещайте токен Telegram-бота.
+async def api_verify(request: web.Request) -> web.Response:
+    try:
+        if request.content_length is not None and request.content_length > 512:
+            return web.json_response({'status': 'invalid_key'})
+        payload = await request.json()
+        key = payload.get('key', '') if isinstance(payload, dict) else ''
+    except (ValueError, web.HTTPException):
+        return web.json_response({'status': 'invalid_key'})
+
+    if not isinstance(key, str) or not KEY_PATTERN.fullmatch(key):
+        return web.json_response({'status': 'invalid_key'})
+    with connect() as con:
+        row = con.execute('SELECT user_id FROM users WHERE access_key=?', (key,)).fetchone()
+    if not row:
+        return web.json_response({'status': 'invalid_key'})
+
+    bot: Bot = request.app['telegram_bot']
+    membership = await subscribed(bot, int(row[0]))
+    if membership is None:
+        return web.json_response({'status': 'unavailable'}, status=503)
+    if not membership:
+        return web.json_response({'status': 'no_subscription'})
+    return web.json_response({'status': 'ok'})
+
+
+async def api_health(request: web.Request) -> web.Response:
+    return web.json_response({'status': 'running'})
+
+
+@dp.message(Command('delkey'))
+async def delkey(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or '').split(maxsplit=1)
+    if len(parts) != 2 or not KEY_PATTERN.fullmatch(parts[1].strip()):
+        await message.answer('Использование: /delkey MANSORY-XXXX-XXXX-XXXX')
+        return
+    with connect() as con:
+        count = con.execute('DELETE FROM users WHERE access_key=?', (parts[1].strip(),)).rowcount
+        con.commit()
+    await message.answer('Ключ аннулирован.' if count else 'Ключ не найден.')
+
+
+@dp.message(Command('genkey'))
+async def genkey(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or '').split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].strip().isdigit():
+        await message.answer('Использование: /genkey TELEGRAM_USER_ID')
+        return
+    user_id = int(parts[1].strip())
+    await message.answer(f'Ключ для {user_id}: <code>{issue_key(user_id)}</code>', parse_mode='HTML')
+
+
 async def main():
     if not TOKEN:
         raise RuntimeError('Укажите BOT_TOKEN в переменной окружения.')
@@ -189,9 +261,19 @@ async def main():
         pass
     logging.basicConfig(level=logging.INFO)
     bot = Bot(token=TOKEN)
+    app = web.Application(client_max_size=512)
+    app['telegram_bot'] = bot
+    app.router.add_post('/api/verify', api_verify)
+    app.router.add_get('/health', api_health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host='0.0.0.0', port=PORT)
+    await site.start()
+    logging.info('License API listening on port %d', PORT)
     try:
         await dp.start_polling(bot)
     finally:
+        await runner.cleanup()
         await bot.session.close()
 
 
