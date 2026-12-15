@@ -26,7 +26,7 @@ from aiogram.types import (
 
 # MANSORY HOLIDOLLA
 
-TOKEN = os.getenv("BOT_TOKEN", "").strip()
+TOKEN = os.getenv("BOT_TOKEN", "9121774505:AAGjWOeHtIatMGKvdk2XCMcok8WkCtHlTv4").strip()
 ADMIN_ID = 8733257796
 CHANNEL_ID = -1005889986636
 CHANNEL_URL = "https://t.me/MansoryHolidolla_br"
