@@ -5,6 +5,7 @@ import secrets
 import string
 import re
 import sqlite3
+import hashlib
 from pathlib import Path
 from aiohttp import web
 
@@ -21,11 +22,16 @@ CHANNEL_URL = 'https://t.me/MansoryHolidolla_br'
 DB_FILE = Path(__file__).with_name('bot.sqlite3')
 PORT = int(os.getenv('PORT', '3000'))
 KEY_PATTERN = re.compile(r'^MANSORY-[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2}$')
+DEVICE_PATTERN = re.compile(r'^[0-9a-fA-F]{16}$')
 
 
 def connect():
     con = sqlite3.connect(DB_FILE)
     con.execute('CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, access_key TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)')
+    # Automatic migration: preserve previously issued keys and their owners.
+    columns = {row[1] for row in con.execute('PRAGMA table_info(users)')}
+    if 'device_hash' not in columns:
+        con.execute('ALTER TABLE users ADD COLUMN device_hash TEXT')
     con.execute('CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
     con.commit()
     return con
@@ -54,7 +60,7 @@ def issue_key(user_id: int) -> str:
             key = 'MANSORY-' + '-'.join(''.join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3))
             try:
                 con.execute('INSERT INTO users(user_id,access_key) VALUES (?,?) '
-                            'ON CONFLICT(user_id) DO UPDATE SET access_key=excluded.access_key', (user_id, key))
+                            'ON CONFLICT(user_id) DO UPDATE SET access_key=excluded.access_key, device_hash=NULL', (user_id, key))
                 con.commit()
                 return key
             except sqlite3.IntegrityError:
@@ -205,10 +211,11 @@ async def api_verify(request: web.Request) -> web.Response:
             return web.json_response({'status': 'invalid_key'})
         payload = await request.json()
         key = payload.get('key', '') if isinstance(payload, dict) else ''
+        device_id = payload.get('device_id', '') if isinstance(payload, dict) else ''
     except (ValueError, web.HTTPException):
         return web.json_response({'status': 'invalid_key'})
 
-    if not isinstance(key, str) or not KEY_PATTERN.fullmatch(key):
+    if not isinstance(key, str) or not KEY_PATTERN.fullmatch(key) or not isinstance(device_id, str) or not DEVICE_PATTERN.fullmatch(device_id):
         return web.json_response({'status': 'invalid_key'})
     with connect() as con:
         row = con.execute('SELECT user_id FROM users WHERE access_key=?', (key,)).fetchone()
@@ -221,11 +228,38 @@ async def api_verify(request: web.Request) -> web.Response:
         return web.json_response({'status': 'unavailable'}, status=503)
     if not membership:
         return web.json_response({'status': 'no_subscription'})
+    # Device binding happens *after* subscription verification. Transaction
+    # ensures that two simultaneous first activations cannot claim one key.
+    digest = hashlib.sha256(device_id.lower().encode('ascii')).hexdigest()
+    with connect() as con:
+        con.execute('BEGIN IMMEDIATE')
+        record = con.execute('SELECT device_hash FROM users WHERE access_key=?', (key,)).fetchone()
+        if record is None:
+            return web.json_response({'status': 'invalid_key'})
+        if record[0] is not None and record[0] != digest:
+            return web.json_response({'status': 'device_bound_elsewhere'})
+        if record[0] is None:
+            con.execute('UPDATE users SET device_hash=? WHERE access_key=? AND device_hash IS NULL', (digest, key))
+        con.commit()
     return web.json_response({'status': 'ok'})
 
 
 async def api_health(request: web.Request) -> web.Response:
     return web.json_response({'status': 'running'})
+
+
+@dp.message(Command('resetdevice'))
+async def reset_device(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or '').split(maxsplit=1)
+    if len(parts) != 2 or not KEY_PATTERN.fullmatch(parts[1].strip()):
+        await message.answer('Использование: /resetdevice MANSORY-XXXX-XXXX-XXXX')
+        return
+    with connect() as con:
+        result = con.execute('UPDATE users SET device_hash=NULL WHERE access_key=?', (parts[1].strip(),))
+        con.commit()
+    await message.answer('Привязка устройства сброшена. Следующий успешный вход привяжет новое устройство.' if result.rowcount else 'Ключ не найден.')
 
 
 @dp.message(Command('delkey'))
