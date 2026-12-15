@@ -29,7 +29,7 @@ from aiogram.types import (
 # MANSORY HOLIDOLLA
 # ======================================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9121774505:AAGjWOeHtIatMGKvdk2XCMcok8WkCtHlTv4").strip()
 
 ADMIN_ID = 8733257796
 
