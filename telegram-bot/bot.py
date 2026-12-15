@@ -14,12 +14,12 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Document, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-TOKEN = os.getenv('BOT_TOKEN', '9121774505:AAGjWOeHtIatMGKvdk2XCMcok8WkCtHlTv4').strip()
+TOKEN = os.getenv('BOT_TOKEN', '').strip()
 CHANNEL_ID = -1005889986636
 ADMIN_ID = 8733257796
 CHANNEL_URL = 'https://t.me/MansoryHolidolla_br'
 DB_FILE = Path(__file__).with_name('bot.sqlite3')
-PORT = int(os.getenv('PORT', '8080'))
+PORT = int(os.getenv('PORT', '3000'))
 KEY_PATTERN = re.compile(r'^MANSORY-[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2}$')
 
 
