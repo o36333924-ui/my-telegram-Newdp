@@ -1,5 +1,6 @@
 
 import asyncio
+import fcntl
 import hashlib
 import html
 import logging
@@ -8,12 +9,10 @@ import re
 import secrets
 import sqlite3
 import string
+import sys
 
-from datetime import datetime, timezone
 from pathlib import Path
-
 from aiohttp import web
-
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
@@ -25,50 +24,29 @@ from aiogram.types import (
     Message,
 )
 
-# ======================================
 # MANSORY HOLIDOLLA
-# ======================================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9121774505:AAGjWOeHtIatMGKvdk2XCMcok8WkCtHlTv4").strip()
-
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = 8733257796
-
 CHANNEL_ID = -1005889986636
 CHANNEL_URL = "https://t.me/MansoryHolidolla_br"
-
 PORT = int(os.getenv("PORT", "3000"))
 
 DB_FILE = Path(__file__).with_name("bot.sqlite3")
 
 KEY_PATTERN = re.compile(
-    r"^MANSORY-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$"
+    r"^MANSORY-[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2}$"
 )
-
-DEVICE_PATTERN = re.compile(
-    r"^[0-9a-fA-F]{16}$"
-)
-
-# Ограничение сброса привязки:
-# 0 = без ограничения
-# 30 = один сброс каждые 30 дней
-
-RESET_COOLDOWN_DAYS = 0
+DEVICE_PATTERN = re.compile(r"^[0-9a-fA-F]{16}$")
 
 TITLE = "<b>MANSORY HOLIDOLLA</b>"
-
 dp = Dispatcher()
 
 
-# ======================================
 # DATABASE
-# ======================================
 
-def db_connect():
-    con = sqlite3.connect(
-        DB_FILE,
-        timeout=30
-    )
-
+def connect():
+    con = sqlite3.connect(DB_FILE, timeout=30)
     con.execute("PRAGMA busy_timeout=30000")
 
     con.execute("""
@@ -82,26 +60,19 @@ def db_connect():
 
     columns = {
         row[1]
-        for row in con.execute(
-            "PRAGMA table_info(users)"
-        )
+        for row in con.execute("PRAGMA table_info(users)")
     }
 
-    migrations = {
-        "device_hash": "TEXT",
-        "device_model": "TEXT",
-        "tg_username": "TEXT",
-        "tg_name": "TEXT",
-        "last_seen": "TEXT",
-        "last_reset": "TEXT",
-        "reset_count": "INTEGER DEFAULT 0",
-    }
-
-    for name, column_type in migrations.items():
-        if name not in columns:
+    for field in (
+        "device_hash",
+        "device_model",
+        "tg_username",
+        "tg_name",
+        "last_seen",
+    ):
+        if field not in columns:
             con.execute(
-                f"ALTER TABLE users "
-                f"ADD COLUMN {name} {column_type}"
+                f"ALTER TABLE users ADD COLUMN {field} TEXT"
             )
 
     con.execute("""
@@ -112,75 +83,55 @@ def db_connect():
     """)
 
     con.commit()
-
     return con
 
 
 def get_setting(name):
-    with db_connect() as con:
+    with connect() as con:
         row = con.execute(
             "SELECT value FROM settings WHERE name=?",
-            (name,)
+            (name,),
         ).fetchone()
-
-    return row[0] if row else None
+        return row[0] if row else None
 
 
 def set_setting(name, value):
-    with db_connect() as con:
+    with connect() as con:
         con.execute("""
             INSERT INTO settings (name, value)
             VALUES (?, ?)
             ON CONFLICT(name)
             DO UPDATE SET value=excluded.value
         """, (name, value))
-
         con.commit()
 
 
-# ======================================
-# KEYS
-# ======================================
-
-def generate_key():
-    alphabet = (
-        string.ascii_uppercase +
-        string.digits
-    )
-
-    blocks = []
-
-    for _ in range(3):
-        block = "".join(
-            secrets.choice(alphabet)
-            for _ in range(4)
-        )
-
-        blocks.append(block)
-
-    return "MANSORY-" + "-".join(blocks)
-
+# KEY SYSTEM
 
 def issue_key(user_id):
-    with db_connect() as con:
-        row = con.execute(
-            "SELECT access_key FROM users "
-            "WHERE user_id=?",
-            (user_id,)
+    alphabet = string.ascii_uppercase + string.digits
+
+    with connect() as con:
+        old = con.execute(
+            "SELECT access_key FROM users WHERE user_id=?",
+            (user_id,),
         ).fetchone()
 
-        if row and KEY_PATTERN.fullmatch(row[0]):
-            return row[0]
+        if old and KEY_PATTERN.fullmatch(old[0]):
+            return old[0]
 
         for _ in range(30):
-            key = generate_key()
+            key = "MANSORY-" + "-".join(
+                "".join(
+                    secrets.choice(alphabet)
+                    for _ in range(4)
+                )
+                for _ in range(3)
+            )
 
             try:
                 con.execute("""
-                    INSERT INTO users (
-                        user_id,
-                        access_key
-                    )
+                    INSERT INTO users(user_id, access_key)
                     VALUES (?, ?)
                     ON CONFLICT(user_id)
                     DO UPDATE SET
@@ -191,758 +142,465 @@ def issue_key(user_id):
                 """, (user_id, key))
 
                 con.commit()
-
                 return key
 
             except sqlite3.IntegrityError:
                 continue
 
-    raise RuntimeError(
-        "Не удалось создать ключ"
-    )
+    raise RuntimeError("Не удалось создать ключ")
 
 
-# ======================================
-# TEXT DESIGN
-# ======================================
+# DESIGN
 
-def page(title, text):
+def screen(title, body):
     return (
         f"{TITLE}\n\n"
         f"<b>{title}</b>\n\n"
-        f"{text}"
+        f"{body}"
     )
 
 
 def main_text():
     return (
-        "<b>MANSORY HOLIDOLLA</b>\n\n"
+        f"{TITLE}\n\n"
         "Подписка подтверждена.\n\n"
         "Выберите нужный раздел."
     )
 
 
-# ======================================
-# BUTTONS
-# ======================================
-
 def menu_keyboard():
+    names = (
+        ("Мой ключ", "get_key"),
+        ("Скачать приложение", "get_apk"),
+        ("Сбросить привязку", "reset_my_device"),
+        ("Проверить подписку", "check_sub"),
+    )
+
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Мой ключ",
-                    callback_data="get_key"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="Скачать приложение",
-                    callback_data="get_apk"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="Сбросить привязку",
-                    callback_data="reset_my_device"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="Проверить подписку",
-                    callback_data="check_sub"
+                    text=name,
+                    callback_data=action,
                 )
             ]
+            for name, action in names
         ]
     )
 
 
 def join_keyboard():
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="Подписаться на канал",
-                    url=CHANNEL_URL
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="Проверить подписку",
-                    callback_data="check_sub"
-                )
-            ]
-        ]
-    )
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="Подписаться на канал",
+                url=CHANNEL_URL,
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="Проверить подписку",
+                callback_data="check_sub",
+            )
+        ],
+    ])
 
 
 def back_keyboard():
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="Вернуться в меню",
-                    callback_data="go_menu"
-                )
-            ]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="Вернуться в меню",
+                callback_data="go_menu",
+            )
         ]
-    )
+    ])
 
 
 def reset_keyboard():
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="Подтвердить сброс",
-                    callback_data="confirm_device_reset"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="Отмена",
-                    callback_data="go_menu"
-                )
-            ]
-        ]
-    )
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="Подтвердить сброс",
+                callback_data="confirm_device_reset",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="Отмена",
+                callback_data="go_menu",
+            )
+        ],
+    ])
 
 
-# ======================================
-# TELEGRAM SUBSCRIPTION
-# ======================================
+# SUBSCRIPTION
 
 async def subscribed(bot, user_id):
     try:
         member = await bot.get_chat_member(
             chat_id=CHANNEL_ID,
-            user_id=user_id
+            user_id=user_id,
         )
-
     except TelegramAPIError as error:
         logging.warning(
-            "Subscription error: %s",
-            error
+            "Ошибка проверки подписки: %s", error
         )
-
         return None
 
     if member.status in (
         ChatMemberStatus.CREATOR,
         ChatMemberStatus.ADMINISTRATOR,
-        ChatMemberStatus.MEMBER
+        ChatMemberStatus.MEMBER,
     ):
         return True
 
     if member.status == ChatMemberStatus.RESTRICTED:
-        return bool(
-            getattr(member, "is_member", False)
-        )
+        return bool(getattr(member, "is_member", False))
 
     return False
 
 
 async def require_subscription(bot, user_id):
-    result = await subscribed(
-        bot,
-        user_id
-    )
+    result = await subscribed(bot, user_id)
 
     if result is None:
         return (
             False,
-            "Не удалось проверить подписку.\n\n"
-            "Повторите попытку позднее."
+            "Не удалось проверить подписку. "
+            "Повторите попытку позднее.",
         )
 
     if not result:
         return (
             False,
-            "У вас нет подписки на наш канал.\n\n"
-            "Подпишитесь и нажмите "
-            "«Проверить подписку»."
+            "Подписка не найдена.\n\n"
+            "Подпишитесь на канал и нажмите "
+            "«Проверить подписку».",
         )
 
     return True, ""
 
-
-# ======================================
-# USER PROFILE
-# ======================================
 
 def update_profile(user):
     if not user:
         return
 
     name = " ".join(
-        filter(
-            None,
-            [
-                user.first_name,
-                user.last_name
-            ]
-        )
+        filter(None, [user.first_name, user.last_name])
     )[:120]
 
-    with db_connect() as con:
+    with connect() as con:
         con.execute("""
             UPDATE users
-            SET
-                tg_username=?,
-                tg_name=?
+            SET tg_username=?, tg_name=?
             WHERE user_id=?
         """, (
             (user.username or "")[:64],
             name,
-            user.id
+            user.id,
         ))
-
         con.commit()
 
 
-# ======================================
-# START
-# ======================================
+# START AND MENU
 
 @dp.message(CommandStart())
 async def start(message: Message, bot: Bot):
     ok, problem = await require_subscription(
-        bot,
-        message.from_user.id
+        bot, message.from_user.id
     )
 
     if not ok:
         await message.answer(
-            page(
-                "Доступ к приложению",
-                problem
-            ),
+            screen("Доступ к приложению", problem),
             parse_mode="HTML",
-            reply_markup=join_keyboard()
+            reply_markup=join_keyboard(),
         )
-
         return
 
-    update_profile(
-        message.from_user
-    )
+    update_profile(message.from_user)
 
     await message.answer(
         main_text(),
         parse_mode="HTML",
-        reply_markup=menu_keyboard()
+        reply_markup=menu_keyboard(),
     )
 
-
-# ======================================
-# MENU
-# ======================================
 
 @dp.callback_query(F.data == "go_menu")
-async def go_menu(
-    callback: CallbackQuery,
-    bot: Bot
-):
+async def go_menu(callback: CallbackQuery, bot: Bot):
     await callback.answer()
 
     ok, problem = await require_subscription(
-        bot,
-        callback.from_user.id
+        bot, callback.from_user.id
     )
 
     if not ok:
         await callback.message.answer(
-            page(
-                "Доступ закрыт",
-                problem
-            ),
+            screen("Доступ закрыт", problem),
             parse_mode="HTML",
-            reply_markup=join_keyboard()
+            reply_markup=join_keyboard(),
         )
-
         return
-
-    update_profile(
-        callback.from_user
-    )
 
     await callback.message.answer(
         main_text(),
         parse_mode="HTML",
-        reply_markup=menu_keyboard()
+        reply_markup=menu_keyboard(),
     )
 
-
-# ======================================
-# CHECK SUBSCRIPTION
-# ======================================
 
 @dp.callback_query(F.data == "check_sub")
-async def check_sub(
-    callback: CallbackQuery,
-    bot: Bot
-):
+async def check_sub(callback: CallbackQuery, bot: Bot):
     await callback.answer()
 
     ok, problem = await require_subscription(
-        bot,
-        callback.from_user.id
+        bot, callback.from_user.id
     )
 
     if not ok:
         await callback.message.answer(
-            page(
-                "Подписка не найдена",
-                problem
-            ),
+            screen("Подписка не найдена", problem),
             parse_mode="HTML",
-            reply_markup=join_keyboard()
+            reply_markup=join_keyboard(),
         )
-
         return
 
-    update_profile(
-        callback.from_user
-    )
+    update_profile(callback.from_user)
 
     await callback.message.answer(
         main_text(),
         parse_mode="HTML",
-        reply_markup=menu_keyboard()
+        reply_markup=menu_keyboard(),
     )
 
 
-# ======================================
 # MY KEY
-# ======================================
 
-@dp.callback_query(F.data == "get_key")
-async def get_key(
-    callback: CallbackQuery,
-    bot: Bot
-):
-    await callback.answer()
-
-    ok, problem = await require_subscription(
-        bot,
-        callback.from_user.id
-    )
+async def send_key(message, bot, user):
+    ok, problem = await require_subscription(bot, user.id)
 
     if not ok:
-        await callback.message.answer(
-            page(
-                "Доступ закрыт",
-                problem
-            ),
+        await message.answer(
+            screen("Доступ закрыт", problem),
             parse_mode="HTML",
-            reply_markup=join_keyboard()
+            reply_markup=join_keyboard(),
         )
-
         return
 
-    key = issue_key(
-        callback.from_user.id
-    )
+    key = issue_key(user.id)
+    update_profile(user)
 
-    update_profile(
-        callback.from_user
-    )
-
-    await callback.message.answer(
-        page(
+    await message.answer(
+        screen(
             "Ваш ключ",
             "Персональный ключ доступа:\n\n"
             f"<code>{html.escape(key)}</code>\n\n"
-            "Скопируйте ключ и вставьте "
-            "его в приложение.\n\n"
+            "Скопируйте ключ и вставьте его "
+            "в приложение.\n\n"
             "Ключ привязывается к одному "
-            "устройству при первой активации."
+            "устройству при первой активации.",
         ),
         parse_mode="HTML",
-        reply_markup=back_keyboard()
+        reply_markup=back_keyboard(),
+    )
+
+
+@dp.callback_query(F.data == "get_key")
+async def get_key(callback: CallbackQuery, bot: Bot):
+    await callback.answer()
+    await send_key(
+        callback.message, bot, callback.from_user
     )
 
 
 @dp.message(Command("mykey"))
-async def mykey(
-    message: Message,
-    bot: Bot
-):
-    ok, problem = await require_subscription(
-        bot,
-        message.from_user.id
-    )
-
-    if not ok:
-        await message.answer(
-            page(
-                "Доступ закрыт",
-                problem
-            ),
-            parse_mode="HTML",
-            reply_markup=join_keyboard()
-        )
-
-        return
-
-    key = issue_key(
-        message.from_user.id
-    )
-
-    update_profile(
-        message.from_user
-    )
-
-    await message.answer(
-        page(
-            "Ваш ключ",
-            f"<code>{html.escape(key)}</code>\n\n"
-            "Ключ действует на одном устройстве."
-        ),
-        parse_mode="HTML",
-        reply_markup=menu_keyboard()
-    )
+async def mykey(message: Message, bot: Bot):
+    await send_key(message, bot, message.from_user)
 
 
-# ======================================
-# RESET DEVICE BUTTON
-# ======================================
+# RESET DEVICE
 
 @dp.callback_query(F.data == "reset_my_device")
-async def reset_my_device(
-    callback: CallbackQuery,
-    bot: Bot
-):
+async def reset_my_device(callback: CallbackQuery, bot: Bot):
     await callback.answer()
 
     ok, problem = await require_subscription(
-        bot,
-        callback.from_user.id
+        bot, callback.from_user.id
     )
 
     if not ok:
         await callback.message.answer(
-            page(
-                "Доступ закрыт",
-                problem
-            ),
+            screen("Доступ закрыт", problem),
             parse_mode="HTML",
-            reply_markup=join_keyboard()
+            reply_markup=join_keyboard(),
         )
-
         return
 
-    with db_connect() as con:
+    with connect() as con:
         row = con.execute("""
-            SELECT
-                access_key,
-                device_hash,
-                device_model
-            FROM users
-            WHERE user_id=?
-        """, (
-            callback.from_user.id,
-        )).fetchone()
+            SELECT access_key, device_hash, device_model
+            FROM users WHERE user_id=?
+        """, (callback.from_user.id,)).fetchone()
 
     if not row:
+        text = "У вас пока нет ключа."
+    elif not row[1]:
+        text = "Ваш ключ ещё не привязан к устройству."
+    else:
+        device = html.escape(row[2] or "Android")
+
         await callback.message.answer(
-            page(
+            screen(
                 "Сброс привязки",
-                "У вас пока нет ключа."
+                f"Текущее устройство: <b>{device}</b>\n\n"
+                "Вы действительно хотите отвязать ключ?\n\n"
+                "После сброса его можно активировать "
+                "на другом телефоне.",
             ),
             parse_mode="HTML",
-            reply_markup=menu_keyboard()
+            reply_markup=reset_keyboard(),
         )
-
         return
-
-    key, device_hash, device_model = row
-
-    if not device_hash:
-        await callback.message.answer(
-            page(
-                "Сброс привязки",
-                "Ваш ключ ещё не привязан "
-                "к устройству."
-            ),
-            parse_mode="HTML",
-            reply_markup=menu_keyboard()
-        )
-
-        return
-
-    device = html.escape(
-        device_model or "Android"
-    )
 
     await callback.message.answer(
-        page(
-            "Сброс привязки",
-            f"Текущее устройство: <b>{device}</b>\n\n"
-            "Вы действительно хотите "
-            "отвязать ключ от этого устройства?\n\n"
-            "После подтверждения ключ можно "
-            "будет активировать на другом телефоне."
-        ),
+        screen("Сброс привязки", text),
         parse_mode="HTML",
-        reply_markup=reset_keyboard()
+        reply_markup=menu_keyboard(),
     )
 
-
-# ======================================
-# CONFIRM RESET
-# ======================================
 
 @dp.callback_query(F.data == "confirm_device_reset")
 async def confirm_device_reset(
     callback: CallbackQuery,
-    bot: Bot
+    bot: Bot,
 ):
     await callback.answer()
 
     ok, problem = await require_subscription(
-        bot,
-        callback.from_user.id
+        bot, callback.from_user.id
     )
 
     if not ok:
         await callback.message.answer(
-            page(
-                "Доступ закрыт",
-                problem
-            ),
+            screen("Доступ закрыт", problem),
             parse_mode="HTML",
-            reply_markup=join_keyboard()
+            reply_markup=join_keyboard(),
         )
-
         return
 
-    user_id = callback.from_user.id
-
-    result_text = ""
-
-    with db_connect() as con:
+    with connect() as con:
         con.execute("BEGIN IMMEDIATE")
 
         row = con.execute("""
-            SELECT
-                access_key,
-                device_hash,
-                last_reset
-            FROM users
-            WHERE user_id=?
-        """, (
-            user_id,
-        )).fetchone()
+            SELECT device_hash
+            FROM users WHERE user_id=?
+        """, (callback.from_user.id,)).fetchone()
 
         if not row:
-            result_text = (
-                "У вас пока нет ключа."
-            )
+            result = "У вас пока нет ключа."
 
-        elif not row[1]:
-            result_text = (
-                "Ваш ключ не привязан "
-                "к устройству."
-            )
+        elif not row[0]:
+            result = "Ваш ключ не привязан к устройству."
 
         else:
-            last_reset = row[2]
+            con.execute("""
+                UPDATE users
+                SET
+                    device_hash=NULL,
+                    device_model=NULL,
+                    last_seen=NULL
+                WHERE user_id=?
+            """, (callback.from_user.id,))
 
-            can_reset = True
-
-            if (
-                RESET_COOLDOWN_DAYS > 0
-                and last_reset
-            ):
-                try:
-                    last_date = datetime.fromisoformat(
-                        last_reset
-                    )
-
-                    if last_date.tzinfo is None:
-                        last_date = last_date.replace(
-                            tzinfo=timezone.utc
-                        )
-
-                    now = datetime.now(
-                        timezone.utc
-                    )
-
-                    days = (
-                        now - last_date
-                    ).total_seconds() / 86400
-
-                    if days < RESET_COOLDOWN_DAYS:
-                        can_reset = False
-
-                        remaining = max(
-                            1,
-                            int(
-                                RESET_COOLDOWN_DAYS - days
-                            ) + 1
-                        )
-
-                        result_text = (
-                            "Повторный сброс пока недоступен.\n\n"
-                            f"Осталось примерно {remaining} дн."
-                        )
-
-                except ValueError:
-                    pass
-
-            if can_reset:
-                current_time = datetime.now(
-                    timezone.utc
-                ).isoformat()
-
-                con.execute("""
-                    UPDATE users
-                    SET
-                        device_hash=NULL,
-                        device_model=NULL,
-                        last_seen=NULL,
-                        last_reset=?,
-                        reset_count=COALESCE(
-                            reset_count, 0
-                        ) + 1
-                    WHERE user_id=?
-                """, (
-                    current_time,
-                    user_id
-                ))
-
-                result_text = (
-                    "Привязка успешно сброшена.\n\n"
-                    "Теперь вы можете активировать "
-                    "свой ключ на другом устройстве.\n\n"
-                    "Сам ключ остался прежним."
-                )
+            result = (
+                "Привязка успешно сброшена.\n\n"
+                "Ключ остался прежним.\n\n"
+                "Теперь его можно активировать "
+                "на другом телефоне."
+            )
 
         con.commit()
 
     await callback.message.answer(
-        page(
-            "Сброс привязки",
-            result_text
-        ),
+        screen("Сброс привязки", result),
         parse_mode="HTML",
-        reply_markup=menu_keyboard()
+        reply_markup=menu_keyboard(),
     )
 
 
-# ======================================
-# DOWNLOAD APK
-# ======================================
+# APK
+
+async def save_apk(message, document):
+    filename = document.file_name or ""
+
+    if not filename.lower().endswith(".apk"):
+        await message.answer("Отправьте APK-файл.")
+        return
+
+    set_setting("apk_file_id", document.file_id)
+    set_setting("apk_filename", filename)
+
+    await message.answer(
+        screen(
+            "Приложение обновлено",
+            "Новый APK доступен подписчикам.",
+        ),
+        parse_mode="HTML",
+    )
+
 
 @dp.callback_query(F.data == "get_apk")
-async def get_apk(
-    callback: CallbackQuery,
-    bot: Bot
-):
+async def get_apk(callback: CallbackQuery, bot: Bot):
     await callback.answer()
 
     ok, problem = await require_subscription(
-        bot,
-        callback.from_user.id
+        bot, callback.from_user.id
     )
 
     if not ok:
         await callback.message.answer(
-            page(
-                "Доступ закрыт",
-                problem
-            ),
+            screen("Доступ закрыт", problem),
             parse_mode="HTML",
-            reply_markup=join_keyboard()
+            reply_markup=join_keyboard(),
         )
-
         return
 
-    apk_file_id = get_setting(
-        "apk_file_id"
-    )
+    file_id = get_setting("apk_file_id")
 
-    if not apk_file_id:
+    if not file_id:
         await callback.message.answer(
-            page(
+            screen(
                 "Скачать приложение",
-                "Приложение пока не загружено."
+                "Приложение пока не загружено.",
             ),
             parse_mode="HTML",
-            reply_markup=back_keyboard()
+            reply_markup=back_keyboard(),
         )
-
         return
 
     try:
         await bot.send_document(
             chat_id=callback.from_user.id,
-            document=apk_file_id,
-            caption=(
-                "<b>MANSORY HOLIDOLLA</b>\n\n"
-                "Установочный файл приложения."
-            ),
-            parse_mode="HTML"
+            document=file_id,
+            caption=f"{TITLE}\n\nУстановочный APK-файл.",
+            parse_mode="HTML",
         )
-
     except TelegramAPIError:
-        logging.exception(
-            "APK send failed"
-        )
+        logging.exception("Ошибка отправки APK")
 
         await callback.message.answer(
-            page(
+            screen(
                 "Ошибка",
-                "Не удалось отправить приложение."
+                "Не удалось отправить приложение.",
             ),
-            parse_mode="HTML"
+            parse_mode="HTML",
         )
-
-
-# ======================================
-# ADMIN UPLOAD APK
-# ======================================
-
-async def save_apk(
-    message: Message,
-    document
-):
-    filename = (
-        document.file_name or ""
-    ).lower()
-
-    if not filename.endswith(".apk"):
-        await message.answer(
-            "Отправьте APK-файл."
-        )
-
-        return
-
-    set_setting(
-        "apk_file_id",
-        document.file_id
-    )
-
-    set_setting(
-        "apk_filename",
-        document.file_name or "app.apk"
-    )
-
-    await message.answer(
-        page(
-            "Приложение обновлено",
-            "Новый APK теперь доступен "
-            "пользователям бота."
-        ),
-        parse_mode="HTML"
-    )
 
 
 @dp.message(Command("setapk"))
-async def set_apk_command(
-    message: Message
-):
+async def set_apk_command(message: Message):
     if message.from_user.id != ADMIN_ID:
         return
 
@@ -953,313 +611,195 @@ async def set_apk_command(
             "Ответьте командой /setapk "
             "на сообщение с APK."
         )
-
         return
 
-    await save_apk(
-        message,
-        reply.document
-    )
+    await save_apk(message, reply.document)
 
 
 @dp.message(F.document)
-async def admin_upload(
-    message: Message
-):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    await save_apk(
-        message,
-        message.document
-    )
+async def admin_upload(message: Message):
+    if message.from_user.id == ADMIN_ID:
+        await save_apk(message, message.document)
 
 
-# ======================================
 # ADMIN STATS
-# ======================================
 
 @dp.message(Command("stats"))
-async def stats(
-    message: Message
-):
+async def stats(message: Message):
     if message.from_user.id != ADMIN_ID:
         return
 
-    with db_connect() as con:
+    with connect() as con:
         rows = con.execute("""
             SELECT
-                user_id,
-                access_key,
-                device_hash,
-                device_model,
-                tg_username,
-                tg_name,
-                last_seen,
-                reset_count
+                user_id, access_key, device_hash,
+                device_model, tg_username, tg_name,
+                last_seen
             FROM users
             ORDER BY user_id
         """).fetchall()
 
-    total = len(rows)
-
-    activated = sum(
-        1 for row in rows
-        if row[2]
-    )
-
-    apk = get_setting(
-        "apk_filename"
-    ) or "Не загружен"
+    activated = sum(1 for row in rows if row[2])
+    apk = get_setting("apk_filename") or "Не загружен"
 
     await message.answer(
-        page(
+        screen(
             "Статистика",
-            f"Выдано ключей: <b>{total}</b>\n"
+            f"Выдано ключей: <b>{len(rows)}</b>\n"
             f"Привязано устройств: <b>{activated}</b>\n"
-            f"Без привязки: <b>{total - activated}</b>\n\n"
-            f"APK: {html.escape(apk)}"
+            f"Без привязки: <b>{len(rows) - activated}</b>\n\n"
+            f"APK: {html.escape(apk)}",
         ),
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
-
-    if not rows:
-        return
 
     chunk = ""
 
-    for index, row in enumerate(
-        rows,
-        1
-    ):
+    for number, row in enumerate(rows, 1):
         (
-            user_id,
-            key,
-            device_hash,
-            device_model,
-            username,
-            name,
-            last_seen,
-            reset_count
+            user_id, key, device_hash,
+            device_model, username, name, last_seen,
         ) = row
 
-        if username:
-            telegram = (
-                "@" + html.escape(username)
-            )
-        else:
-            telegram = html.escape(
-                name or "Неизвестный пользователь"
-            )
+        tg_user = (
+            "@" + html.escape(username)
+            if username
+            else html.escape(name or "Неизвестен")
+        )
 
         device = (
-            html.escape(
-                device_model or "Android"
-            )
+            html.escape(device_model or "Android")
             if device_hash
             else "Не активирован"
         )
 
-        status = (
-            "Привязан"
-            if device_hash
-            else "Нет привязки"
-        )
-
         entry = (
-            f"<b>Пользователь #{index}</b>\n\n"
-            f"Telegram: {telegram}\n"
+            f"<b>Пользователь #{number}</b>\n"
+            f"Telegram: {tg_user}\n"
             f"ID: <code>{user_id}</code>\n"
             f"Ключ: <code>{html.escape(key)}</code>\n"
             f"Устройство: {device}\n"
-            f"Статус: {status}\n"
-            f"Сбросов привязки: {reset_count or 0}\n"
+            f"Привязка: {'Да' if device_hash else 'Нет'}\n"
             f"Последний вход: "
             f"{html.escape(last_seen or 'Нет данных')} UTC\n\n"
         )
 
         if len(chunk) + len(entry) > 3500:
-            await message.answer(
-                chunk,
-                parse_mode="HTML"
-            )
-
+            await message.answer(chunk, parse_mode="HTML")
             chunk = ""
 
         chunk += entry
 
     if chunk:
-        await message.answer(
-            chunk,
-            parse_mode="HTML"
-        )
+        await message.answer(chunk, parse_mode="HTML")
 
 
-# ======================================
-# ADMIN GENERATE KEY
-# ======================================
+# ADMIN COMMANDS
 
 @dp.message(Command("genkey"))
-async def genkey(
-    message: Message
-):
+async def genkey(message: Message):
     if message.from_user.id != ADMIN_ID:
         return
 
-    parts = (
-        message.text or ""
-    ).split(maxsplit=1)
+    parts = (message.text or "").split(maxsplit=1)
 
-    if (
-        len(parts) != 2
-        or not parts[1].isdigit()
-    ):
+    if len(parts) != 2 or not parts[1].isdigit():
         await message.answer(
             "Использование: /genkey TELEGRAM_ID"
         )
-
         return
 
-    user_id = int(
-        parts[1]
-    )
-
-    key = issue_key(
-        user_id
-    )
+    user_id = int(parts[1])
+    key = issue_key(user_id)
 
     await message.answer(
-        page(
+        screen(
             "Ключ пользователя",
-            f"Telegram ID: <code>{user_id}</code>\n\n"
-            f"<code>{html.escape(key)}</code>"
+            f"ID: <code>{user_id}</code>\n\n"
+            f"<code>{html.escape(key)}</code>",
         ),
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
-# ======================================
-# ADMIN DELETE KEY
-# ======================================
-
 @dp.message(Command("delkey"))
-async def delkey(
-    message: Message
-):
+async def delkey(message: Message):
     if message.from_user.id != ADMIN_ID:
         return
 
-    parts = (
-        message.text or ""
-    ).split(maxsplit=1)
+    parts = (message.text or "").split(maxsplit=1)
 
     if (
         len(parts) != 2
-        or not KEY_PATTERN.fullmatch(
-            parts[1].strip()
-        )
+        or not KEY_PATTERN.fullmatch(parts[1].strip())
     ):
         await message.answer(
             "Использование:\n"
             "/delkey MANSORY-XXXX-XXXX-XXXX"
         )
-
         return
 
-    key = parts[1].strip()
-
-    with db_connect() as con:
-        result = con.execute(
-            "DELETE FROM users "
-            "WHERE access_key=?",
-            (key,)
-        )
-
-        count = result.rowcount
-
+    with connect() as con:
+        count = con.execute(
+            "DELETE FROM users WHERE access_key=?",
+            (parts[1].strip(),),
+        ).rowcount
         con.commit()
 
     await message.answer(
-        page(
+        screen(
             "Удаление ключа",
-            (
-                "Ключ удалён."
-                if count
-                else "Ключ не найден."
-            )
+            "Ключ удалён." if count else "Ключ не найден.",
         ),
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
-# ======================================
-# ADMIN RESET DEVICE
-# ======================================
-
 @dp.message(Command("resetdevice"))
-async def admin_reset_device(
-    message: Message
-):
+async def admin_reset_device(message: Message):
     if message.from_user.id != ADMIN_ID:
         return
 
-    parts = (
-        message.text or ""
-    ).split(maxsplit=1)
+    parts = (message.text or "").split(maxsplit=1)
 
     if (
         len(parts) != 2
-        or not KEY_PATTERN.fullmatch(
-            parts[1].strip()
-        )
+        or not KEY_PATTERN.fullmatch(parts[1].strip())
     ):
         await message.answer(
             "Использование:\n"
             "/resetdevice MANSORY-XXXX-XXXX-XXXX"
         )
-
         return
 
-    key = parts[1].strip()
-
-    with db_connect() as con:
-        result = con.execute("""
+    with connect() as con:
+        count = con.execute("""
             UPDATE users
             SET
                 device_hash=NULL,
                 device_model=NULL,
                 last_seen=NULL
             WHERE access_key=?
-        """, (
-            key,
-        ))
-
-        count = result.rowcount
+        """, (parts[1].strip(),)).rowcount
 
         con.commit()
 
     await message.answer(
-        page(
-            "Сброс устройства",
+        screen(
+            "Сброс привязки",
             (
-                "Привязка сброшена.\n\n"
-                "Ключ можно использовать "
-                "на новом устройстве."
-            )
-            if count
-            else "Ключ не найден."
+                "Привязка сброшена."
+                if count
+                else "Ключ не найден."
+            ),
         ),
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
 
 
-# ======================================
 # LICENSE API
-# ======================================
 
-async def api_verify(
-    request: web.Request
-):
+async def api_verify(request):
     try:
         if (
             request.content_length is not None
@@ -1269,32 +809,16 @@ async def api_verify(
                 {"status": "invalid_key"}
             )
 
-        payload = await request.json()
+        data = await request.json()
 
-        if not isinstance(payload, dict):
-            return web.json_response(
-                {"status": "invalid_key"}
-            )
+        if not isinstance(data, dict):
+            raise ValueError("Invalid JSON")
 
-        key = payload.get(
-            "key",
-            ""
-        )
+        key = data.get("key", "")
+        device_id = data.get("device_id", "")
+        model = data.get("device_model", "")
 
-        device_id = payload.get(
-            "device_id",
-            ""
-        )
-
-        device_model = payload.get(
-            "device_model",
-            ""
-        )
-
-    except (
-        ValueError,
-        web.HTTPException
-    ):
+    except (ValueError, web.HTTPException):
         return web.json_response(
             {"status": "invalid_key"}
         )
@@ -1304,18 +828,17 @@ async def api_verify(
         or not KEY_PATTERN.fullmatch(key)
         or not isinstance(device_id, str)
         or not DEVICE_PATTERN.fullmatch(device_id)
-        or not isinstance(device_model, str)
-        or len(device_model) > 100
+        or not isinstance(model, str)
+        or len(model) > 100
     ):
         return web.json_response(
             {"status": "invalid_key"}
         )
 
-    with db_connect() as con:
+    with connect() as con:
         row = con.execute(
-            "SELECT user_id FROM users "
-            "WHERE access_key=?",
-            (key,)
+            "SELECT user_id FROM users WHERE access_key=?",
+            (key,),
         ).fetchone()
 
     if not row:
@@ -1323,88 +846,58 @@ async def api_verify(
             {"status": "invalid_key"}
         )
 
-    user_id = int(
-        row[0]
-    )
+    bot = request.app["telegram_bot"]
 
-    bot = request.app[
-        "telegram_bot"
-    ]
+    member = await subscribed(bot, int(row[0]))
 
-    membership = await subscribed(
-        bot,
-        user_id
-    )
-
-    if membership is None:
+    if member is None:
         return web.json_response(
             {"status": "unavailable"},
-            status=503
+            status=503,
         )
 
-    if not membership:
+    if not member:
         return web.json_response(
             {"status": "no_subscription"}
         )
 
-    device_model = "".join(
-        character
-        for character in device_model
-        if (
-            character.isprintable()
-            and character not in "<>"
-        )
-    )[:80] or "Android"
-
     device_hash = hashlib.sha256(
-        device_id.lower().encode(
-            "ascii"
-        )
+        device_id.lower().encode("ascii")
     ).hexdigest()
 
-    with db_connect() as con:
-        con.execute(
-            "BEGIN IMMEDIATE"
-        )
+    model = "".join(
+        c for c in model
+        if c.isprintable() and c not in "<>"
+    )[:80] or "Android"
+
+    with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
 
         record = con.execute(
-            "SELECT device_hash "
-            "FROM users WHERE access_key=?",
-            (key,)
+            "SELECT device_hash FROM users WHERE access_key=?",
+            (key,),
         ).fetchone()
 
         if not record:
-            con.commit()
-
             return web.json_response(
                 {"status": "invalid_key"}
             )
 
-        saved_hash = record[0]
-
         if (
-            saved_hash is not None
-            and saved_hash != device_hash
+            record[0] is not None
+            and record[0] != device_hash
         ):
-            con.commit()
-
             return web.json_response(
-                {
-                    "status":
-                    "device_bound_elsewhere"
-                }
+                {"status": "device_bound_elsewhere"}
             )
 
-        if saved_hash is None:
+        if record[0] is None:
             con.execute("""
                 UPDATE users
                 SET device_hash=?
                 WHERE access_key=?
                   AND device_hash IS NULL
-            """, (
-                device_hash,
-                key
-            ))
+            """, (device_hash, key))
 
         con.execute("""
             UPDATE users
@@ -1412,96 +905,77 @@ async def api_verify(
                 device_model=?,
                 last_seen=CURRENT_TIMESTAMP
             WHERE access_key=?
-        """, (
-            device_model,
-            key
-        ))
+        """, (model, key))
 
         con.commit()
 
-    return web.json_response(
-        {"status": "ok"}
-    )
+    return web.json_response({"status": "ok"})
 
 
-# ======================================
-# HEALTH API
-# ======================================
-
-async def api_health(
-    request: web.Request
-):
+async def api_health(request):
     return web.json_response(
         {"status": "running"}
     )
 
 
-# ======================================
-# MAIN
-# ======================================
+# SINGLE INSTANCE PROTECTION
 
-async def main():
-    if not BOT_TOKEN:
-        raise RuntimeError(
-            "Укажите BOT_TOKEN "
-            "в переменной окружения."
-        )
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format=(
-            "%(asctime)s | "
-            "%(levelname)s | "
-            "%(message)s"
-        )
-    )
-
-    with db_connect():
-        pass
-
-    bot = Bot(
-        token=BOT_TOKEN
-    )
-
-    app = web.Application(
-        client_max_size=512
-    )
-
-    app["telegram_bot"] = bot
-
-    app.router.add_post(
-        "/api/verify",
-        api_verify
-    )
-
-    app.router.add_get(
-        "/health",
-        api_health
-    )
-
-    runner = web.AppRunner(
-        app
-    )
-
-    await runner.setup()
-
-    site = web.TCPSite(
-        runner,
-        host="0.0.0.0",
-        port=PORT
-    )
-
-    await site.start()
-
-    logging.info(
-        "MANSORY API started on port %s",
-        PORT
-    )
+def acquire_lock():
+    lock = open("/tmp/mansory_holidolla.lock", "w")
 
     try:
-        await dp.start_polling(
-            bot
+        fcntl.flock(
+            lock.fileno(),
+            fcntl.LOCK_EX | fcntl.LOCK_NB,
         )
+    except BlockingIOError:
+        lock.close()
+        return None
+
+    lock.write(str(os.getpid()))
+    lock.flush()
+    return lock
+
+
+# MAIN
+
+async def main():
+    if not TOKEN:
+        raise RuntimeError(
+            "Укажите BOT_TOKEN в переменных окружения."
+        )
+
+    with connect():
+        pass
+
+    bot = Bot(token=TOKEN)
+
+    app = web.Application(client_max_size=512)
+    app["telegram_bot"] = bot
+
+    app.router.add_post("/api/verify", api_verify)
+    app.router.add_get("/health", api_health)
+
+    runner = web.AppRunner(app)
+
+    try:
+        await runner.setup()
+
+        site = web.TCPSite(
+            runner,
+            host="0.0.0.0",
+            port=PORT,
+        )
+
+        await site.start()
+
+        logging.info(
+            "MANSORY API started on port %s",
+            PORT,
+        )
+
+        # Polling запускается только здесь.
+        await dp.start_polling(bot)
 
     finally:
         await runner.cleanup()
@@ -1509,4 +983,26 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    logging.basicConfig(
+        level=logging.INFO,
+        format=(
+            "%(asctime)s | "
+            "%(levelname)s | "
+            "%(message)s"
+        ),
+    )
+
+    lock = acquire_lock()
+
+    if lock is None:
+        logging.error(
+            "MANSORY HOLIDOLLA уже запущен "
+            "в этом контейнере."
+        )
+        sys.exit(1)
+
+    try:
+        asyncio.run(main())
+    finally:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()
