@@ -311,6 +311,32 @@ async def admin_upload(message: Message):
         await save_apk(message, message.document)
 
 
+@dp.message(Command('enable'))
+async def enable_service(message: Message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    set_setting('license_service_status', '1')
+    await message.answer(screen('СТАТУС СЕРВИСА', 'Доступ к проверке лицензий включён (1).'), parse_mode='HTML')
+
+
+@dp.message(Command('disable'))
+async def disable_service(message: Message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    set_setting('license_service_status', '2')
+    await message.answer(screen('СТАТУС СЕРВИСА', 'Доступ к проверке лицензий отключён (2).'), parse_mode='HTML')
+
+
+@dp.message(Command('status'))
+async def service_status(message: Message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    state = get_setting('license_service_status') or '1'
+    await message.answer(screen('СТАТУС СЕРВИСА',
+                                f'Статус: {state} — ' + ('включён' if state == '1' else 'отключён')),
+                         parse_mode='HTML')
+
+
 @dp.message(Command('stats'))
 async def stats(message: Message):
     if message.from_user.id != ADMIN_ID:
@@ -366,6 +392,10 @@ async def mykey(message: Message, bot: Bot):
 # Ключ является секретом доступа (bearer credential). Не публикуйте его.
 # Проверка всегда выполняется на сервере; в APK не размещайте токен Telegram-бота.
 async def api_verify(request: web.Request) -> web.Response:
+    # Fail closed when the owner disables access. Stored in the existing SQLite DB.
+    if get_setting('license_service_status') == '2':
+        return web.json_response({'status': 'disabled', 'service_status': 2},
+                                 headers={'Cache-Control': 'no-store'})
     try:
         if request.content_length is not None and request.content_length > 512:
             return web.json_response({'status': 'invalid_key'})
@@ -404,7 +434,11 @@ async def api_verify(request: web.Request) -> web.Response:
             con.execute('UPDATE users SET device_hash=? WHERE access_key=? AND device_hash IS NULL', (digest, key))
         con.execute('UPDATE users SET device_model=?, last_seen=CURRENT_TIMESTAMP WHERE access_key=?', (device_model, key))
         con.commit()
-    return web.json_response({'status': 'ok'})
+    if get_setting('license_service_status') == '2':
+        return web.json_response({'status': 'disabled', 'service_status': 2},
+                                 headers={'Cache-Control': 'no-store'})
+    return web.json_response({'status': 'ok', 'service_status': 1},
+                             headers={'Cache-Control': 'no-store'})
 
 
 async def api_health(request: web.Request) -> web.Response:
