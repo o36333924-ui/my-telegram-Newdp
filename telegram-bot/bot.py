@@ -337,6 +337,34 @@ async def service_status(message: Message):
                          parse_mode='HTML')
 
 
+# Client versions are compared numerically: 6.10 > 6.9.
+VERSION_PATTERN = re.compile(r'^\d+(?:\.\d+){1,2}$')
+
+
+def version_parts(value: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in value.split('.'))
+
+
+@dp.message(Command('setversion'))
+async def set_minimum_version(message: Message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    args = (message.text or '').split()
+    if len(args) != 2 or not VERSION_PATTERN.fullmatch(args[1]):
+        await message.answer('Использование: /setversion 6.1')
+        return
+    value = args[1]
+    set_setting('license_min_version', value)
+    await message.answer(f'Минимальная версия: {value}. Старые версии больше не получат доступ.')
+
+
+@dp.message(Command('version'))
+async def show_minimum_version(message: Message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+    await message.answer('Минимальная версия: ' + (get_setting('license_min_version') or '6.0'))
+
+
 @dp.message(Command('stats'))
 async def stats(message: Message):
     if message.from_user.id != ADMIN_ID:
@@ -403,11 +431,18 @@ async def api_verify(request: web.Request) -> web.Response:
         key = payload.get('key', '') if isinstance(payload, dict) else ''
         device_id = payload.get('device_id', '') if isinstance(payload, dict) else ''
         device_model = payload.get('device_model', '') if isinstance(payload, dict) else ''
+        client_version = payload.get('version', '6.0') if isinstance(payload, dict) else '6.0'
     except (ValueError, web.HTTPException):
         return web.json_response({'status': 'invalid_key'})
 
     if not isinstance(key, str) or not KEY_PATTERN.fullmatch(key) or not isinstance(device_id, str) or not DEVICE_PATTERN.fullmatch(device_id) or not isinstance(device_model, str) or len(device_model) > 100:
         return web.json_response({'status': 'invalid_key'})
+    minimum_version = get_setting('license_min_version') or '6.0'
+    if (not isinstance(client_version, str) or
+            not VERSION_PATTERN.fullmatch(client_version) or
+            version_parts(client_version) < version_parts(minimum_version)):
+        return web.json_response({'status': 'update_required', 'min_version': minimum_version},
+                                 headers={'Cache-Control': 'no-store'})
     with connect() as con:
         row = con.execute('SELECT user_id FROM users WHERE access_key=?', (key,)).fetchone()
     if not row:
