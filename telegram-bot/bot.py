@@ -18,7 +18,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Document, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-TOKEN = os.getenv('BOT_TOKEN', '9121774505:AAGjWOeHtIatMGKvdk2XCMcok8WkCtHlTv4').strip()
+TOKEN = os.getenv('BOT_TOKEN', '').strip()
 ADMIN_ID = 8733257796
 CHANNELS = (
     (-1005889986636, 'Mansory Holidolla', 'https://t.me/MansoryHolidolla_br'),
@@ -28,6 +28,8 @@ CHANNELS = (
 # Without DB_PATH, use bot.sqlite3 next to this bot.py (as in the old version).
 DB_FILE = Path(os.getenv('DB_PATH', str(Path(__file__).with_name('bot.sqlite3')))).expanduser().resolve()
 PORT = int(os.getenv('PORT', '3000'))
+DASHBOARD_PORT = int(os.getenv('DASHBOARD_PORT', '8080'))
+DASHBOARD_HOST = '127.0.0.1'  # Do not expose user/license data on public network
 KEY_PATTERN = re.compile(r'^MANSORY-[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2}$')
 DEVICE_PATTERN = re.compile(r'^[0-9a-fA-F]{16}$')
 
@@ -367,43 +369,91 @@ async def show_minimum_version(message: Message):
 
 @dp.message(Command('stats'))
 async def stats(message: Message):
-    if message.from_user.id != ADMIN_ID:
+    if not message.from_user or message.from_user.id != ADMIN_ID:
         return
+    await message.answer(
+        screen('СТАТИСТИКА',
+               f'Веб-панель: http://127.0.0.1:{DASHBOARD_PORT}\n\n'
+               'Открывайте на компьютере, где запущен бот. '
+               'Если бот находится на сервере, используйте SSH-туннель.'),
+        parse_mode='HTML'
+    )
+
+
+def dashboard_html() -> str:
+    # Read-only dashboard, only on the loopback interface.
     with connect() as con:
         rows = con.execute(
             'SELECT user_id, access_key, device_hash, device_model, '
-            'tg_username, tg_name, last_seen FROM users ORDER BY user_id'
+            'tg_username, tg_name, last_seen FROM users ORDER BY user_id DESC'
         ).fetchall()
-    apk_name = get_setting('apk_filename') or 'не загружен'
+    count = len(rows)
     activated = sum(1 for r in rows if r[2])
-    header = screen('СТАТИСТИКА',
-        f'Выдано ключей: <b>{len(rows)}</b>\n'
-        f'Активных привязок: <b>{activated}</b>\n'
-        f'APK: {html.escape(apk_name)}')
-    await message.answer(header, parse_mode='HTML')
-    if not rows:
-        return
-    chunks = []
-    current = ''
-    for i, (user_id, key, device_hash, device_model, username, name, last_seen) in enumerate(rows, 1):
-        user = f'@{html.escape(username)}' if username else html.escape(name or 'Неизвестен')
-        model = html.escape(device_model or 'Модель не передана') if device_hash else 'Не активирован'
-        entry = (f'<b>ПОЛЬЗОВАТЕЛЬ {i}</b>\n'
-                 f'Telegram: {user}\n'
-                 f'ID: <code>{user_id}</code>\n'
-                 f'Ключ: <code>{html.escape(key)}</code>\n'
-                 f'Устройство: {model}\n'
-                 f'Привязка: {"Да" if device_hash else "Нет"}\n'
-                 f'Последний вход: {html.escape(last_seen or "Нет данных")} UTC\n'
-                 '\n')
-        if len(current) + len(entry) > 3500:
-            chunks.append(current)
-            current = ''
-        current += entry
-    if current:
-        chunks.append(current)
-    for chunk in chunks:
-        await message.answer(chunk, parse_mode='HTML')
+    apk_name = get_setting('apk_filename') or 'Не загружен'
+    minimum_version = get_setting('license_min_version') or '6.0'
+    enabled = get_setting('license_service_status') != '2'
+
+    def safe(value):
+        return html.escape(str(value or ''), quote=True)
+
+    items = []
+    for user_id, key, device_hash, device_model, username, name, last_seen in rows:
+        person = ('@' + username) if username else (name or 'Без имени')
+        # Avoid displaying usable license keys in a dashboard screenshot.
+        masked_key = (key[:8] + '••••-' + key[-4:]) if key else '—'
+        status = '<span class="tag active">Активирован</span>' if device_hash else '<span class="tag">Не активирован</span>'
+        items.append(
+            '<tr><td class="identity"><strong>' + safe(person) + '</strong><small>' + safe(user_id) + '</small></td>'
+            '<td class="monospace">' + safe(masked_key) + '</td>'
+            '<td>' + safe(device_model if device_hash else '—') + '</td>'
+            '<td>' + status + '</td>'
+            '<td class="date">' + safe(last_seen or '—') + '</td></tr>'
+        )
+    table_rows = ''.join(items) or '<tr><td colspan="5" class="empty">Пока нет пользователей</td></tr>'
+    service = '<span class="on">Работает</span>' if enabled else '<span class="off">Отключён</span>'
+    return f'''<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30"><title>Mansory | Статистика</title>
+<style>
+:root{{color-scheme:dark;font-family:Inter,system-ui,-apple-system,Segoe UI,sans-serif;background:#0b0e14;color:#f5f7fb}}
+*{{box-sizing:border-box}} body{{margin:0}} .layout{{max-width:1220px;margin:auto;padding:32px 22px 70px}}
+header{{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:32px}}
+.logo{{font-weight:850;font-size:21px;letter-spacing:1px}}.logo em{{font-style:normal;color:#a78bfa}}
+.sub{{font-size:13px;color:#8f98ab;margin-top:5px}} .pill{{background:#172a23;color:#7ce6af;border:1px solid #244e38;padding:7px 12px;border-radius:20px;font-size:12px}}
+h1{{font-size:29px;letter-spacing:-.7px;margin:0 0 7px}}p{{color:#929aab;font-size:14px;margin:0 0 24px}}
+.cards{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:28px}}
+.card,.panel{{background:#121721;border:1px solid #242b38;border-radius:14px}}.card{{padding:22px}}.card label{{display:block;font-size:12px;color:#949eaf;margin-bottom:12px}}.card b{{font-size:27px}}
+.on{{color:#83e5b2}}.off{{color:#ff9292}}.card .textvalue{{font-size:20px}}
+.panel{{overflow:hidden}}.paneltop{{padding:22px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}}
+h2{{font-size:17px;margin:0}}input{{background:#0d1119;color:white;border:1px solid #303747;border-radius:9px;padding:11px 13px;width:280px;max-width:100%;outline:none}}
+input:focus{{border-color:#9c85f5}}.scroll{{overflow-x:auto}}table{{width:100%;border-collapse:collapse;font-size:13px;text-align:left}}
+th{{background:#181e29;color:#929bad;font-weight:600;white-space:nowrap}}th,td{{padding:15px 20px;border-top:1px solid #252b37}}td{{color:#d5dbe6}}tbody tr:hover{{background:#181e29}}
+.identity strong,.identity small{{display:block}}.identity small{{color:#8590a3;font-size:11px;margin-top:5px}}.monospace{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;white-space:nowrap}}
+.tag{{display:inline-block;background:#282c37;color:#a8afbd;padding:6px 9px;border-radius:7px;white-space:nowrap;font-size:11px}}.tag.active{{background:#193329;color:#84e2aa}}.date{{white-space:nowrap;color:#a7afbf}}.empty{{text-align:center;padding:35px;color:#8f98ab}}
+footer{{font-size:12px;color:#737f92;margin-top:20px}}@media(max-width:850px){{.cards{{grid-template-columns:repeat(2,1fr)}}}}@media(max-width:480px){{.cards{{grid-template-columns:1fr 1fr;gap:9px}}.card{{padding:15px}}.card b{{font-size:20px}}.layout{{padding:22px 12px}}}}
+</style></head><body><main class="layout">
+<header><div><div class="logo">MANSORY <em>HOLIDOLLA</em></div><div class="sub">Локальная панель администратора</div></div><span class="pill">● LOCAL</span></header>
+<h1>Статистика</h1><p>Данные из SQLite-бота · автообновление каждые 30 секунд</p>
+<div class="cards"><section class="card"><label>Всего пользователей</label><b>{count}</b></section>
+<section class="card"><label>Активных привязок</label><b>{activated}</b></section>
+<section class="card"><label>Минимальная версия</label><b>{safe(minimum_version)}</b></section>
+<section class="card"><label>Лицензионный сервис</label><b class="textvalue">{service}</b></section></div>
+<div class="panel"><div class="paneltop"><div><h2>Пользователи</h2><div class="sub">APK: {safe(apk_name)}</div></div>
+<input id="search" type="search" placeholder="Поиск по пользователям..." aria-label="Поиск"></div>
+<div class="scroll"><table id="users"><thead><tr><th>Telegram</th><th>Ключ (частично скрыт)</th><th>Устройство</th><th>Привязка</th><th>Последний вход (UTC)</th></tr></thead>
+<tbody>{table_rows}</tbody></table></div></div>
+<footer>Страница доступна только на компьютере с ботом. Ключи и идентификаторы устройств не раскрываются полностью.</footer>
+</main><script>
+const search=document.getElementById('search');search.addEventListener('input',()=>{{const q=search.value.toLocaleLowerCase();document.querySelectorAll('#users tbody tr').forEach(row=>{{row.hidden=!row.textContent.toLocaleLowerCase().includes(q)}})}});
+</script></body></html>'''
+
+
+async def dashboard_page(request: web.Request) -> web.Response:
+    return web.Response(text=dashboard_html(), content_type='text/html', charset='utf-8', headers={
+        'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+        'Referrer-Policy': 'no-referrer',
+    })
 
 
 @dp.message(Command('mykey'))
@@ -537,9 +587,17 @@ async def main():
     site = web.TCPSite(runner, host='0.0.0.0', port=PORT)
     await site.start()
     logging.info('MANSORY API started on port %d', PORT)
+    dashboard_app = web.Application()
+    dashboard_app.router.add_get('/', dashboard_page)
+    dashboard_runner = web.AppRunner(dashboard_app)
     try:
+        await dashboard_runner.setup()
+        dashboard_site = web.TCPSite(dashboard_runner, host=DASHBOARD_HOST, port=DASHBOARD_PORT)
+        await dashboard_site.start()
+        logging.info('Dashboard available at http://%s:%d', DASHBOARD_HOST, DASHBOARD_PORT)
         await dp.start_polling(bot)
     finally:
+        await dashboard_runner.cleanup()
         await runner.cleanup()
         await bot.session.close()
 
