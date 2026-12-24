@@ -18,7 +18,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Document, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-TOKEN = os.getenv('BOT_TOKEN', '').strip()
+TOKEN = os.getenv('BOT_TOKEN', '9121774505:AAGjWOeHtIatMGKvdk2XCMcok8WkCtHlTv4').strip()
 ADMIN_ID = 8733257796
 CHANNELS = (
     (-1005889986636, 'Mansory Holidolla', 'https://t.me/MansoryHolidolla_br'),
